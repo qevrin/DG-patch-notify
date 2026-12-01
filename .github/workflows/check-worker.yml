@@ -117,6 +117,8 @@ jobs:
           def call(path, method="GET", body=None, authenticated=False):
               headers = {
                   "Content-Type": "application/json",
+                  "Accept": "application/json",
+                  "User-Agent": "DG-Patch-Notify/1.0",
                   "CF-Access-Client-Id": client_id,
                   "CF-Access-Client-Secret": client_secret,
               }
@@ -153,14 +155,15 @@ jobs:
                   )
 
           print("=== 1. Worker 상태 확인 ===")
+          print("요청 프로그램: DG-Patch-Notify/1.0")
 
           status, health = call("/health")
 
           if status == 403:
               raise SystemExit(
-                  "HTTP 403: 위 '응답 본문'의 오류 코드와 응답 헤더를 확인하세요. "
-                  "현재 정보만으로 Access 또는 다른 보안 규칙 중 "
-                  "어느 쪽에서 차단됐는지 확정할 수 없습니다."
+                  "HTTP 403: 요청이 계속 차단되고 있습니다. "
+                  "응답 본문이 1010이면 User-Agent 변경만으로 해결되지 않은 것이므로 "
+                  "실제 적용된 Cloudflare 보안 규칙을 확인해야 합니다."
               )
 
           if status in (301, 302, 303, 307, 308):
@@ -184,6 +187,8 @@ jobs:
 
           print("=== 2. 업로드 인증 없는 요청 차단 확인 ===")
 
+          # Cloudflare Access 인증은 유지하고,
+          # Worker의 별도 업로드 인증만 제외합니다.
           status, result = call(
               "/jobs",
               method="POST",
@@ -200,6 +205,7 @@ jobs:
 
           print("=== 3. 업로드 인증 키 일치 확인 ===")
 
+          # 빈 데이터이므로 인증이 성공해도 저장되지 않아야 합니다.
           status, result = call(
               "/jobs",
               method="POST",
