@@ -1,0 +1,250 @@
+name: Prepare and Upload Patch to Cloudflare
+
+on:
+  workflow_dispatch:
+    inputs:
+      game:
+        description: "수집·요약할 게임"
+        required: true
+        type: choice
+        options:
+          - overwatch
+          - valorant
+          - pubg
+
+permissions:
+  contents: read
+
+jobs:
+  prepare-upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: 저장소 다운로드
+        uses: actions/checkout@v4
+
+      - name: Python 설치
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 의존성 설치
+        run: pip install -r requirements.txt
+
+      - name: 브라우저 설치
+        if: inputs.game != 'valorant'
+        run: playwright install --with-deps chromium
+
+      - name: 공식 패치 수집 및 AI 요약 후 업로드
+        env:
+          TEST_GAME: ${{ inputs.game }}
+          OVERWATCH_SOURCE: blizzard
+          GEMINI_MODEL: gemini-3.8-flash
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          WORKER_BASE_URL: ${{ vars.WORKER_BASE_URL }}
+          WORKER_UPLOAD_TOKEN: ${{ secrets.WORKER_UPLOAD_TOKEN }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        run: |
+          python -u - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.request
+          import urllib.error
+          from datetime import datetime, timedelta
+          from urllib.parse import urlsplit
+          from zoneinfo import ZoneInfo
+
+          sys.path.insert(0, "scripts")
+          import check_patches as patches
+
+          game = os.environ["TEST_GAME"]
+          base = os.environ.get("WORKER_BASE_URL", "").strip().rstrip("/")
+
+          url = urlsplit(base)
+          if (
+              url.scheme != "https"
+              or not url.hostname
+              or url.username
+              or url.password
+              or url.path not in ("", "/")
+              or url.query
+              or url.fragment
+          ):
+              raise SystemExit("WORKER_BASE_URL 설정을 확인하세요.")
+
+          required = (
+              "GEMINI_API_KEY",
+              "WORKER_UPLOAD_TOKEN",
+              "CF_ACCESS_CLIENT_ID",
+              "CF_ACCESS_CLIENT_SECRET",
+          )
+
+          for name in required:
+              value = os.environ.get(name, "")
+              if not value:
+                  raise SystemExit(f"{name} Secret이 없습니다.")
+              if value != value.strip() or "\n" in value or "\r" in value:
+                  raise SystemExit(f"{name}에 공백 또는 줄바꿈이 있습니다.")
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          client = urllib.request.build_opener(NoRedirect)
+
+          access_headers = {
+              "Accept": "application/json",
+              "User-Agent": "DG-Patch-Notify/1.0",
+              "CF-Access-Client-Id": os.environ["CF_ACCESS_CLIENT_ID"],
+              "CF-Access-Client-Secret": os.environ["CF_ACCESS_CLIENT_SECRET"],
+          }
+
+          def request_json(path, payload=None):
+              headers = dict(access_headers)
+              body = None
+              method = "GET"
+
+              if payload is not None:
+                  method = "POST"
+                  body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                  headers["Content-Type"] = "application/json"
+                  headers["Authorization"] = (
+                      "Bearer " + os.environ["WORKER_UPLOAD_TOKEN"]
+                  )
+
+                  if len(body) > 64 * 1024:
+                      raise SystemExit("업로드 데이터가 64KB를 초과했습니다.")
+
+              request = urllib.request.Request(
+                  base + path,
+                  data=body,
+                  headers=headers,
+                  method=method,
+              )
+
+              try:
+                  with client.open(request, timeout=30) as response:
+                      result = json.loads(response.read(65536))
+                      if not isinstance(result, dict):
+                          raise ValueError("잘못된 응답 형식")
+                      return result
+
+              except urllib.error.HTTPError as error:
+                  raise SystemExit(
+                      f"Worker {path} 요청 실패: HTTP {error.code}"
+                  ) from None
+
+              except Exception as error:
+                  raise SystemExit(
+                      f"Worker 연결 실패: {type(error).__name__}"
+                  ) from None
+
+          # 전송 비활성 상태를 먼저 확인합니다.
+          health = request_json("/health")
+          if (
+              health.get("ok") is not True
+              or health.get("database") != "ready"
+              or health.get("upload_auth") != "configured"
+              or health.get("delivery") != "disabled"
+          ):
+              raise SystemExit(
+                  "전송 비활성 상태를 확인할 수 없어 업로드를 중단합니다."
+              )
+
+          targets = {
+              "valorant": (patches.fetch_valorant_ids, 0xFF4655),
+              "pubg": (patches.fetch_pubg_ids, 0xF2A900),
+              "overwatch": (patches.fetch_overwatch_ids, 0xF99E1A),
+          }
+
+          fetch_ids, color = targets[game]
+
+          print(f"1. 공식 패치노트 수집 시작: {game}")
+          try:
+              ids = fetch_ids()
+          except Exception as error:
+              raise SystemExit(
+                  f"공식 목록 수집 실패: {type(error).__name__}"
+              ) from None
+
+          if not ids:
+              raise SystemExit("공식 목록에서 패치노트를 찾지 못했습니다.")
+
+          article_url = ids[0]
+          print(f"2. 목록 첫 번째 글 선택: {article_url}")
+
+          try:
+              details = patches.fetch_article_details(article_url)
+          except Exception as error:
+              raise SystemExit(
+                  f"본문 수집 실패: {type(error).__name__}"
+              ) from None
+
+          raw_text = details.get("raw_text", "")
+          if not raw_text.strip():
+              raise SystemExit("수집한 본문이 비어 있습니다.")
+
+          print(f"3. 본문 수집 완료: {len(raw_text)}자")
+          print("4. Gemini 요약 시작")
+
+          summary = patches.summarize_with_ai(raw_text)
+          if (
+              not isinstance(summary, dict)
+              or not summary.get("intro")
+              or not summary.get("sections")
+          ):
+              raise SystemExit(
+                  "AI 요약 실패: 원문 대신 업로드하지 않고 종료합니다."
+              )
+
+          embed = patches.build_embed_from_ai(details, summary, color)
+          print("5. AI 요약 카드 생성 완료")
+
+          korea = ZoneInfo("Asia/Seoul")
+          now = datetime.now(korea)
+          scheduled = now.replace(
+              hour=21, minute=0, second=0, microsecond=0
+          )
+
+          if scheduled <= now:
+              scheduled += timedelta(days=1)
+
+          repository = os.environ["GITHUB_REPOSITORY"]
+          banner_url = (
+              f"https://raw.githubusercontent.com/{repository}"
+              f"/main/assets/{game}_banner.png"
+          )
+
+          job = {
+              "game": game,
+              "format": "ai",
+              "article_url": article_url,
+              "payload": {"embeds": [embed]},
+              "banner_url": banner_url,
+              "scheduled_at": int(scheduled.timestamp()),
+          }
+
+          result = request_json("/jobs", job)
+
+          if (
+              result.get("ok") is not True
+              or result.get("delivery") != "disabled"
+              or not isinstance(result.get("inserted"), bool)
+          ):
+              raise SystemExit("Worker의 저장 결과를 확인할 수 없습니다.")
+
+          if result["inserted"]:
+              print("6. D1에 AI 요약 저장 완료")
+              print(
+                  "저장한 예정 시각:",
+                  scheduled.strftime("%Y-%m-%d %H:%M 한국시간"),
+              )
+          else:
+              print("6. 같은 글이 이미 저장되어 있습니다. 중복 추가하지 않았습니다.")
+              print("기존에 저장된 예정 시각과 내용은 유지됩니다.")
+
+          print("완료: 디스코드 전송 및 기존 운영 기록 변경 없음")
+          PY
