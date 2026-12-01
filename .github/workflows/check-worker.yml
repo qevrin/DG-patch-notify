@@ -12,7 +12,7 @@ jobs:
     timeout-minutes: 3
 
     steps:
-      - name: Check Worker health and authentication
+      - name: Worker 연결 및 인증 검사
         env:
           WORKER_BASE_URL: ${{ vars.WORKER_BASE_URL }}
           WORKER_UPLOAD_TOKEN: ${{ secrets.WORKER_UPLOAD_TOKEN }}
@@ -43,23 +43,29 @@ jobs:
               or url.fragment
           ):
               raise SystemExit(
-                  "WORKER_BASE_URL에 /health를 제외한 Worker HTTPS 주소를 입력하세요."
+                  "WORKER_BASE_URL에 /health를 제외한 Worker HTTPS 기본 주소를 입력하세요."
               )
 
-          required = {
+          secrets = {
               "WORKER_UPLOAD_TOKEN": token,
               "CF_ACCESS_CLIENT_ID": client_id,
               "CF_ACCESS_CLIENT_SECRET": client_secret,
           }
 
-          for name, value in required.items():
+          for name, value in secrets.items():
               if not value:
                   raise SystemExit(f"{name} Secret이 없습니다.")
 
               if value != value.strip() or "\n" in value or "\r" in value:
                   raise SystemExit(
-                      f"{name}에 앞뒤 공백 또는 줄바꿈이 있습니다. Secret을 확인하세요."
+                      f"{name}에 앞뒤 공백 또는 줄바꿈이 있습니다."
                   )
+
+          def redact(text):
+              for value in secrets.values():
+                  if value:
+                      text = text.replace(value, "[비밀 값 가림]")
+              return text
 
           class NoRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self, *args, **kwargs):
@@ -67,7 +73,14 @@ jobs:
 
           client = urllib.request.build_opener(NoRedirect)
 
-          def show_response(path, status, headers):
+          def parse_json(raw):
+              try:
+                  result = json.loads(raw)
+                  return result if isinstance(result, dict) else {}
+              except (ValueError, UnicodeDecodeError):
+                  return {}
+
+          def show_response(path, status, headers, raw):
               print(f"요청 경로: {path}")
               print(f"HTTP 상태: {status}")
 
@@ -77,23 +90,29 @@ jobs:
                   "CF-Mitigated",
                   "Content-Type",
               ):
-                  print(f"{name}: {headers.get(name, '(없음)')}")
+                  value = headers.get(name, "(없음)")
+                  print(f"{name}: {redact(value)}")
 
               location = headers.get("Location")
               if location:
                   destination = urlsplit(location)
-                  # 로그인 토큰 등이 포함될 수 있는 쿼리는 출력하지 않습니다.
                   if destination.hostname:
-                      print("리다이렉트 대상 호스트:", destination.hostname)
+                      print(
+                          "리다이렉트 대상 호스트:",
+                          redact(destination.hostname),
+                      )
                   else:
                       print("리다이렉트: 같은 호스트 내 이동")
 
-          def parse_json(raw):
-              try:
-                  result = json.loads(raw)
-                  return result if isinstance(result, dict) else {}
-              except (ValueError, UnicodeDecodeError):
-                  return {}
+              if status >= 400:
+                  text = raw.decode("utf-8", errors="replace")
+                  text = redact(text)
+                  text = "".join(
+                      char
+                      for char in text
+                      if char in "\n\t" or char.isprintable()
+                  )
+                  print("응답 본문:", text[:1000] or "(비어 있음)")
 
           def call(path, method="GET", body=None, authenticated=False):
               headers = {
@@ -114,15 +133,21 @@ jobs:
 
               try:
                   with client.open(request, timeout=30) as response:
-                      show_response(path, response.status, response.headers)
-                      return response.status, parse_json(response.read(65536))
+                      raw = response.read(65536)
+                      show_response(
+                          path,
+                          response.status,
+                          response.headers,
+                          raw,
+                      )
+                      return response.status, parse_json(raw)
 
               except urllib.error.HTTPError as error:
-                  show_response(path, error.code, error.headers)
-                  return error.code, parse_json(error.read(65536))
+                  raw = error.read(65536)
+                  show_response(path, error.code, error.headers, raw)
+                  return error.code, parse_json(raw)
 
               except Exception as error:
-                  # 예외 전문에는 민감 정보가 포함될 수 있어 종류만 출력합니다.
                   raise SystemExit(
                       "Worker 연결 실패: " + type(error).__name__
                   )
@@ -133,8 +158,9 @@ jobs:
 
           if status == 403:
               raise SystemExit(
-                  "HTTP 403: 요청이 거부됐습니다. "
-                  "위 응답 헤더와 Cloudflare의 Access·보안 설정을 대조해야 합니다."
+                  "HTTP 403: 위 '응답 본문'의 오류 코드와 응답 헤더를 확인하세요. "
+                  "현재 정보만으로 Access 또는 다른 보안 규칙 중 "
+                  "어느 쪽에서 차단됐는지 확정할 수 없습니다."
               )
 
           if status in (301, 302, 303, 307, 308):
@@ -189,5 +215,5 @@ jobs:
               )
 
           print("3. 인증 키 일치 확인, 잘못된 데이터 거부 정상")
-          print("완료: DB 작업 추가 및 Discord 전송 없이 검증했습니다.")
+          print("완료: DB 작업 추가 및 디스코드 전송 없이 검증했습니다.")
           PY
