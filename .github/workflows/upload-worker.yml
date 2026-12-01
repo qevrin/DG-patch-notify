@@ -40,7 +40,7 @@ jobs:
         env:
           TEST_GAME: ${{ inputs.game }}
           OVERWATCH_SOURCE: blizzard
-          GEMINI_MODEL: gemini-3.8-flash
+          GEMINI_MODEL: gemini-3.5-flash-lite
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           WORKER_BASE_URL: ${{ vars.WORKER_BASE_URL }}
           WORKER_UPLOAD_TOKEN: ${{ secrets.WORKER_UPLOAD_TOKEN }}
