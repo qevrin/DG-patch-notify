@@ -1,0 +1,173 @@
+name: Check Gemini API
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "확인할 API 모델 ID"
+        required: true
+        default: "gemini-3.8-flash"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+
+    steps:
+      - name: Python 설치
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 짧은 문장으로 Gemini 요청 확인
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TEST_MODEL: ${{ inputs.model }}
+        run: |
+          python -u - <<'PY'
+          import json
+          import os
+          import re
+          import time
+          import urllib.request
+          import urllib.error
+
+          key = os.environ.get("GEMINI_API_KEY", "")
+          model = os.environ.get("TEST_MODEL", "").strip()
+
+          if not key:
+              raise SystemExit("GEMINI_API_KEY Secret이 없습니다.")
+
+          if key != key.strip() or "\n" in key or "\r" in key:
+              raise SystemExit("API 키에 공백 또는 줄바꿈이 있습니다.")
+
+          if not re.fullmatch(r"[A-Za-z0-9._-]+", model):
+              raise SystemExit("모델 ID 형식이 올바르지 않습니다.")
+
+          def safe(value):
+              text = str(value).replace(key, "[비밀 값 가림]")
+              return "".join(
+                  char for char in text
+                  if char in "\n\t" or char.isprintable()
+              )[:1000]
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          client = urllib.request.build_opener(NoRedirect)
+
+          endpoint = (
+              "https://generativelanguage.googleapis.com"
+              f"/v1beta/models/{model}:generateContent"
+          )
+
+          payload = {
+              "contents": [
+                  {
+                      "role": "user",
+                      "parts": [
+                          {
+                              "text": "다른 설명 없이 '정상'이라는 단어만 답하세요."
+                          }
+                      ]
+                  }
+              ],
+              "generationConfig": {
+                  "maxOutputTokens": 1024
+              }
+          }
+
+          request = urllib.request.Request(
+              endpoint,
+              data=json.dumps(payload).encode("utf-8"),
+              headers={
+                  "Content-Type": "application/json",
+                  "Accept": "application/json",
+                  "User-Agent": "DG-Patch-Notify/1.0",
+                  "x-goog-api-key": key,
+              },
+              method="POST",
+          )
+
+          print("모델:", model)
+          print("요청 횟수: 1회 — 자동 재시도 없음")
+          print("입력: 다른 설명 없이 '정상'이라는 단어만 답하세요.")
+
+          started = time.monotonic()
+
+          try:
+              with client.open(request, timeout=90) as response:
+                  status = response.status
+                  raw = response.read(65536)
+
+          except urllib.error.HTTPError as error:
+              print("소요 시간:", round(time.monotonic() - started, 1), "초")
+              print("HTTP 상태:", error.code)
+
+              raw = error.read(65536)
+
+              try:
+                  data = json.loads(raw)
+                  detail = data.get("error", {})
+
+                  if not isinstance(detail, dict):
+                      detail = {}
+
+                  print("API 오류 상태:", safe(detail.get("status", "(없음)")))
+                  print("상세 메시지:", safe(detail.get("message", "(없음)")))
+
+              except (ValueError, UnicodeDecodeError, AttributeError):
+                  print(
+                      "응답 본문:",
+                      safe(raw.decode("utf-8", errors="replace")),
+                  )
+
+              raise SystemExit("짧은 요청도 API에서 실패했습니다.") from None
+
+          except Exception as error:
+              print("소요 시간:", round(time.monotonic() - started, 1), "초")
+              print("통신 오류 종류:", type(error).__name__)
+              raise SystemExit("응답을 정상적으로 받지 못했습니다.") from None
+
+          print("소요 시간:", round(time.monotonic() - started, 1), "초")
+          print("HTTP 상태:", status)
+
+          try:
+              data = json.loads(raw)
+              candidates = data.get("candidates", [])
+
+              if not candidates:
+                  feedback = data.get("promptFeedback", {})
+                  print(
+                      "차단 사유:",
+                      safe(feedback.get("blockReason", "(없음)")),
+                  )
+                  raise SystemExit("API 응답은 받았지만 생성 결과가 없습니다.")
+
+              candidate = candidates[0]
+              reason = candidate.get("finishReason", "(없음)")
+
+              text = "".join(
+                  part.get("text", "")
+                  for part in candidate.get("content", {}).get("parts", [])
+                  if not part.get("thought")
+              )
+
+              print("생성 종료 사유:", safe(reason))
+              print("모델 응답:", safe(text) or "(텍스트 없음)")
+
+              if reason != "STOP" or not text.strip():
+                  raise SystemExit(
+                      "API 요청은 성공했지만 텍스트 생성이 정상 완료되지 않았습니다."
+                  )
+
+              print("성공: 짧은 문장에 대한 Gemini 응답을 확인했습니다.")
+
+          except (ValueError, UnicodeDecodeError, AttributeError, TypeError):
+              raise SystemExit("응답 JSON을 해석하지 못했습니다.") from None
+          PY
