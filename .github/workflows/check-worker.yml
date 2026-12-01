@@ -19,7 +19,7 @@ jobs:
           CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
           CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
         run: |
-          python - <<'PY'
+          python -u - <<'PY'
           import json
           import os
           import urllib.request
@@ -56,21 +56,52 @@ jobs:
               if not value:
                   raise SystemExit(f"{name} Secret이 없습니다.")
 
+              if value != value.strip() or "\n" in value or "\r" in value:
+                  raise SystemExit(
+                      f"{name}에 앞뒤 공백 또는 줄바꿈이 있습니다. Secret을 확인하세요."
+                  )
+
           class NoRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self, *args, **kwargs):
                   return None
 
           client = urllib.request.build_opener(NoRedirect)
 
+          def show_response(path, status, headers):
+              print(f"요청 경로: {path}")
+              print(f"HTTP 상태: {status}")
+
+              for name in (
+                  "Server",
+                  "CF-Ray",
+                  "CF-Mitigated",
+                  "Content-Type",
+              ):
+                  print(f"{name}: {headers.get(name, '(없음)')}")
+
+              location = headers.get("Location")
+              if location:
+                  destination = urlsplit(location)
+                  # 로그인 토큰 등이 포함될 수 있는 쿼리는 출력하지 않습니다.
+                  if destination.hostname:
+                      print("리다이렉트 대상 호스트:", destination.hostname)
+                  else:
+                      print("리다이렉트: 같은 호스트 내 이동")
+
+          def parse_json(raw):
+              try:
+                  result = json.loads(raw)
+                  return result if isinstance(result, dict) else {}
+              except (ValueError, UnicodeDecodeError):
+                  return {}
+
           def call(path, method="GET", body=None, authenticated=False):
-              # 모든 요청은 Cloudflare Access 서비스 인증을 사용합니다.
               headers = {
                   "Content-Type": "application/json",
                   "CF-Access-Client-Id": client_id,
                   "CF-Access-Client-Secret": client_secret,
               }
 
-              # 업로드 인증 검사에만 Worker의 별도 인증 키를 추가합니다.
               if authenticated:
                   headers["Authorization"] = "Bearer " + token
 
@@ -83,31 +114,27 @@ jobs:
 
               try:
                   with client.open(request, timeout=30) as response:
-                      raw = response.read()
-                      try:
-                          result = json.loads(raw)
-                      except (ValueError, UnicodeDecodeError):
-                          result = {}
-                      return response.status, result
+                      show_response(path, response.status, response.headers)
+                      return response.status, parse_json(response.read(65536))
 
               except urllib.error.HTTPError as error:
-                  try:
-                      result = json.loads(error.read())
-                  except (ValueError, UnicodeDecodeError):
-                      result = {}
-                  return error.code, result
+                  show_response(path, error.code, error.headers)
+                  return error.code, parse_json(error.read(65536))
 
               except Exception as error:
+                  # 예외 전문에는 민감 정보가 포함될 수 있어 종류만 출력합니다.
                   raise SystemExit(
                       "Worker 연결 실패: " + type(error).__name__
                   )
+
+          print("=== 1. Worker 상태 확인 ===")
 
           status, health = call("/health")
 
           if status == 403:
               raise SystemExit(
-                  "HTTP 403: Cloudflare Access의 Service Auth 정책과 "
-                  "서비스 토큰 연결을 확인하세요."
+                  "HTTP 403: 요청이 거부됐습니다. "
+                  "위 응답 헤더와 Cloudflare의 Access·보안 설정을 대조해야 합니다."
               )
 
           if status in (301, 302, 303, 307, 308):
@@ -117,7 +144,6 @@ jobs:
 
           if (
               status != 200
-              or not isinstance(health, dict)
               or health.get("ok") is not True
               or health.get("database") != "ready"
               or health.get("upload_auth") != "configured"
@@ -130,6 +156,8 @@ jobs:
 
           print("1. Worker·DB 연결 정상, 전송 비활성 확인")
 
+          print("=== 2. 업로드 인증 없는 요청 차단 확인 ===")
+
           status, result = call(
               "/jobs",
               method="POST",
@@ -137,16 +165,14 @@ jobs:
               authenticated=False,
           )
 
-          if (
-              status != 401
-              or not isinstance(result, dict)
-              or result.get("error") != "Unauthorized"
-          ):
+          if status != 401 or result.get("error") != "Unauthorized":
               raise SystemExit(
                   f"업로드 인증 없는 요청 차단 확인 실패: HTTP {status}"
               )
 
           print("2. 업로드 인증 없는 요청 차단 정상")
+
+          print("=== 3. 업로드 인증 키 일치 확인 ===")
 
           status, result = call(
               "/jobs",
@@ -155,11 +181,7 @@ jobs:
               authenticated=True,
           )
 
-          if (
-              status != 400
-              or not isinstance(result, dict)
-              or result.get("error") != "Invalid job fields"
-          ):
+          if status != 400 or result.get("error") != "Invalid job fields":
               raise SystemExit(
                   f"업로드 인증 확인 실패: HTTP {status}. "
                   "Worker의 UPLOAD_TOKEN과 GitHub의 WORKER_UPLOAD_TOKEN이 "
