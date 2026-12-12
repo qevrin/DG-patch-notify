@@ -2,7 +2,7 @@ name: Prepare and Upload PUBG Coupon Candidates
 
 on:
   schedule:
-    - cron: '13,43 * * * *'
+    - cron: '7 11 * * *' # 20:07 KST
   workflow_dispatch:
     inputs:
       upload:
