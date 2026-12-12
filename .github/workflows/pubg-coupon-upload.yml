@@ -1,0 +1,50 @@
+name: Prepare and Upload PUBG Coupon Candidates
+
+on:
+  schedule:
+    - cron: '13,43 * * * *'
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: "Cloudflare에 업로드 (기본값: 수집 결과만 확인)"
+        type: boolean
+        required: true
+        default: false
+      source_url:
+        description: "선택: 공식 PUBG 한국어 공지 URL. 비우면 새 공지 자동 탐색"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pubg-coupon-collect
+  cancel-in-progress: false
+
+jobs:
+  prepare-upload:
+    if: github.event_name != 'schedule' || vars.PUBG_COUPON_COLLECTION_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install project dependencies
+        run: pip install -r requirements.txt
+      - name: Install Chromium for source discovery
+        if: ${{ github.event_name == 'schedule' || inputs.source_url == '' }}
+        run: python -m playwright install --with-deps chromium
+      - name: Collect official PUBG coupon candidates
+        env:
+          PUBG_COUPON_UPLOAD: ${{ github.event_name == 'schedule' || inputs.upload }}
+          PUBG_COUPON_SOURCE_URL: ${{ inputs.source_url }}
+          WORKER_BASE_URL: ${{ vars.WORKER_BASE_URL }}
+          WORKER_UPLOAD_TOKEN: ${{ secrets.WORKER_UPLOAD_TOKEN }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        run: python -u scripts/upload_pubg_coupons.py
+
