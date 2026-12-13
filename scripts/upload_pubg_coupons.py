@@ -29,6 +29,9 @@ def gather(source):
     )
     if process.returncode or len(process.stdout) > 100_000:
         raise PreparationError("공식 공지 수집이 완료되지 않아 업로드하지 않았습니다.")
+    for line in process.stderr.splitlines():
+        if line.startswith(("CouponQuest discovery: ", "CouponQuest discovery unavailable: ")):
+            print(line)
     # Existing Playwright helper may emit status lines before the final JSON.
     try:
         return json.loads(process.stdout)
@@ -57,9 +60,9 @@ def prepare(candidates, now):
             raise PreparationError("공식 출처 또는 만료 시각이 올바르지 않습니다.") from None
         if until.utcoffset() is None:
             raise PreparationError("만료 시각에 시간대가 없습니다.")
-        if until <= now:
+        if until <= now or not any(label.casefold() in {"steam", "스팀"} for label in labels):
             continue
-        payload = {"code": code, "source_url": source, "expires_at": until.astimezone(timezone.utc).isoformat(), "platform_labels": sorted(set(labels))}
+        payload = {"code": code, "source_url": source, "expires_at": until.astimezone(timezone.utc).isoformat(), "platform_labels": ["Steam"]}
         if code in pending and pending[code] != payload:
             raise PreparationError("동일 쿠폰 코드에 서로 다른 출처 또는 조건이 있어 업로드하지 않았습니다.")
         pending[code] = payload
@@ -116,4 +119,3 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

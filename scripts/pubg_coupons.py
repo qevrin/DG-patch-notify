@@ -7,9 +7,10 @@ import re
 import sys
 from datetime import datetime
 from html.parser import HTMLParser
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, Request
+from urllib.robotparser import RobotFileParser
 from zoneinfo import ZoneInfo
 
 KST = ZoneInfo("Asia/Seoul")
@@ -23,7 +24,7 @@ CODE = re.compile(TOKEN)
 SHARED = re.compile(r"누구나\s*(?:사용|입력|등록)|한\s*계정당\s*한\s*번|계정\s*당\s*1\s*회|공용\s*(?:리딤|쿠폰)\s*코드")
 RESTRICTED = re.compile(r"개인별|개별\s*지급|추천\s*코드|당첨자|이메일|메일로|현장(?:에서|\s*배포)|선착순|보상\s*인벤토리|퀘스트를?\s*완료|양도\s*금지")
 END = re.compile(r"(\d{2}|\d{4})[./-](\d{1,2})[./-](\d{1,2})\.?\s*,?\s*(\d{1,2})(?::(\d{2}))?\s*(AM|PM)?\s*\(?(KST|UTC)\)?\s*까지", re.I)
-TARGETS = re.compile(r"Steam|Kakao|카카오|Epic Games Store|Epic|PlayStation|Xbox|콘솔|PC", re.I)
+TARGETS = re.compile(r"Steam|스팀|Kakao|카카오|Epic Games Store|Epic|PlayStation|Xbox|콘솔|PC", re.I)
 
 def canonical(url):
     try:
@@ -126,6 +127,79 @@ def fetch(url):
             raise ValueError("article too large")
         return raw.decode("utf-8")
 
+CQ_HOST = "https://couponquest.net"
+CQ_LIST = CQ_HOST + "/games/krmobile"
+CQ_DETAIL = re.compile(r"/coupons/krmobile-([a-z0-9-]{5,32})-[0-9]{1,12}")
+USER_AGENT = "DG-Patch-Notify"
+
+class CouponLinks(HTMLParser):
+    def __init__(self, html):
+        super().__init__()
+        self.links = []
+        self.feed(html)
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a":
+            href = dict(attrs).get("href")
+            if href:
+                self.links.append(href)
+
+def couponquest_get(url, content_type):
+    with build_opener(NoRedirect).open(
+        Request(url, headers={"User-Agent": USER_AGENT}), timeout=10
+    ) as response:
+        if response.headers.get_content_type() != content_type:
+            raise ValueError("unexpected CouponQuest content type")
+        raw = response.read(1_000_001)
+        if len(raw) > 1_000_000:
+            raise ValueError("CouponQuest response too large")
+        return raw.decode("utf-8-sig")
+
+def couponquest_sources(get=couponquest_get):
+    # CouponQuest discovers candidates; it does not establish Steam eligibility.
+    robots_url = CQ_HOST + "/robots.txt"
+    policy = RobotFileParser(robots_url)
+    try:
+        policy.parse(get(robots_url, "text/plain").splitlines())
+    except HTTPError as error:
+        if error.code not in (404, 410):
+            raise
+        policy.parse([])
+    if not policy.can_fetch(USER_AGENT, CQ_LIST):
+        raise ValueError("CouponQuest robots disallows collection")
+    paths = {}
+    for href in CouponLinks(get(CQ_LIST, "text/html")).links:
+        path = href.removeprefix(CQ_HOST)
+        match = CQ_DETAIL.fullmatch(path)
+        if match:
+            paths[path] = match[1].upper()
+    if not paths:
+        raise ValueError("CouponQuest page format not recognized")
+    trusted = {}
+    failed = False
+    for path, code in list(paths.items())[:8]:
+        url = CQ_HOST + path
+        if not policy.can_fetch(USER_AGENT, url):
+            continue
+        try:
+            links = CouponLinks(get(url, "text/html")).links
+        except (OSError, ValueError):
+            failed = True
+            continue
+        for href in links:
+            try:
+                article = canonical(href)
+            except ValueError:
+                continue
+            trusted.setdefault(article, set()).add(code)
+    return trusted, len(paths), failed
+
+def steam_only(record):
+    if not any(label.casefold() in {"steam", "스팀"} for label in record["platform_labels"]):
+        return None
+    return {**record, "platform_labels": ["Steam"]}
+
 def discover():
     # Reuse the repository's normal Playwright installation if requested.
     from check_patches import browser_links
@@ -174,12 +248,28 @@ def main(argv=None):
             urls.extend(discovered)
         except Exception as error:
             failures.append(type(error).__name__)
+    direct_urls = set(urls)
+    couponquest = {}
+    # Separate source failures: CouponQuest must not block healthy official notices.
+    if args.discover:
+        try:
+            couponquest, count, partial = couponquest_sources()
+            print(f"CouponQuest discovery: candidates={count} official_links={len(couponquest)} partial={partial}", file=sys.stderr)
+            urls.extend(couponquest)
+        except (OSError, ValueError) as error:
+            status = error.code if isinstance(error, HTTPError) else type(error).__name__
+            print(f"CouponQuest discovery unavailable: {status}", file=sys.stderr)
     for url in dict.fromkeys(urls):
         try:
             for coupon in collect(url, fetch(url), now):
-                results.setdefault(coupon["code"], coupon)
+                candidate = steam_only(coupon)
+                if candidate and (url in direct_urls or candidate["code"] in couponquest[url]):
+                    results.setdefault(candidate["code"], candidate)
         except (OSError, URLError, ValueError) as error:
-            failures.append(type(error).__name__)
+            if url in direct_urls:
+                failures.append(type(error).__name__)
+            else:
+                print(f"CouponQuest discovery unavailable: linked article {type(error).__name__}", file=sys.stderr)
     print(json.dumps(list(results.values()), ensure_ascii=False, indent=2))
     if failures:
         print(f"Coupon collection incomplete: {len(failures)} source error(s)", file=sys.stderr)
@@ -187,4 +277,3 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
