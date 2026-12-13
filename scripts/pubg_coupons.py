@@ -210,11 +210,14 @@ def discover():
     )
     urls = []
     failures = []
-    for index, pattern in lists:
+    for (index, pattern), label in zip(lists, ("news", "events")):
         try:
             links = browser_links(index, pattern)
         except Exception as error:
             failures.append(type(error).__name__)
+            detail = re.search(r"HTTP ([1-5][0-9]{2})", str(error))
+            status = f" HTTP {detail[1]}" if detail else ""
+            print(f"PUBG source: {label} index {type(error).__name__}{status}", file=sys.stderr)
             continue
         found = []
         for link in links:
@@ -225,6 +228,7 @@ def discover():
                     found.append(candidate)
         if not found:
             failures.append("NoOfficialArticleLinks")
+        print(f"PUBG source: {label} index links={len(found)}", file=sys.stderr)
         urls.extend(found[:10])
     return urls, failures
 
@@ -268,6 +272,8 @@ def main(argv=None):
         except (OSError, URLError, ValueError) as error:
             if url in direct_urls:
                 failures.append(type(error).__name__)
+                status = f" HTTP {error.code}" if isinstance(error, HTTPError) else ""
+                print(f"PUBG source: article {urlsplit(url).path} {type(error).__name__}{status}", file=sys.stderr)
             else:
                 print(f"CouponQuest discovery unavailable: linked article {type(error).__name__}", file=sys.stderr)
     print(json.dumps(list(results.values()), ensure_ascii=False, indent=2))
