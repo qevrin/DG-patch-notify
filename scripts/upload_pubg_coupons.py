@@ -60,7 +60,9 @@ def prepare(candidates, now):
             raise PreparationError("공식 출처 또는 만료 시각이 올바르지 않습니다.") from None
         if until.utcoffset() is None:
             raise PreparationError("만료 시각에 시간대가 없습니다.")
-        if until <= now or not any(label.casefold() in {"steam", "스팀"} for label in labels):
+        if not any(label.casefold() in {"steam", "스팀"} for label in labels):
+            raise PreparationError("스팀용으로 확인되지 않은 쿠폰 후보가 포함되어 있습니다.")
+        if until <= now:
             continue
         payload = {"code": code, "source_url": source, "expires_at": until.astimezone(timezone.utc).isoformat(), "platform_labels": ["Steam"]}
         if code in pending and pending[code] != payload:
