@@ -27,11 +27,11 @@ def gather(source):
         [sys.executable, str(script), *args], capture_output=True,
         text=True, encoding="utf-8", env=env, timeout=480, check=False,
     )
+    for line in process.stderr.splitlines():
+        if line.startswith(("CouponQuest discovery: ", "CouponQuest discovery unavailable: ", "Coupon collection incomplete: ", "PUBG source: ")):
+            print(line)
     if process.returncode or len(process.stdout) > 100_000:
         raise PreparationError("공식 공지 수집이 완료되지 않아 업로드하지 않았습니다.")
-    for line in process.stderr.splitlines():
-        if line.startswith(("CouponQuest discovery: ", "CouponQuest discovery unavailable: ")):
-            print(line)
     # Existing Playwright helper may emit status lines before the final JSON.
     try:
         return json.loads(process.stdout)
