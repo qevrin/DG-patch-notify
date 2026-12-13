@@ -214,7 +214,8 @@ def discover():
         try:
             links = browser_links(index, pattern)
         except Exception as error:
-            failures.append(type(error).__name__)
+            if label == "news":
+                failures.append(type(error).__name__)
             detail = re.search(r"HTTP ([1-5][0-9]{2})", str(error))
             status = f" HTTP {detail[1]}" if detail else ""
             print(f"PUBG source: {label} index {type(error).__name__}{status}", file=sys.stderr)
@@ -227,7 +228,10 @@ def discover():
                 if candidate not in found:
                     found.append(candidate)
         if not found:
-            failures.append("NoOfficialArticleLinks")
+            if label == "news":
+                failures.append("NoOfficialArticleLinks")
+            else:
+                print("PUBG source: events index has no usable article links; continuing with official news", file=sys.stderr)
         print(f"PUBG source: {label} index links={len(found)}", file=sys.stderr)
         urls.extend(found[:10])
     return urls, failures
