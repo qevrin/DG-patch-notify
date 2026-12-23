@@ -29,6 +29,10 @@ from bs4 import BeautifulSoup
 class SourceError(RuntimeError):
     """비밀 값을 포함하지 않는 수집·요약 오류."""
 
+    def __init__(self, message, *, status_code=None):
+        super().__init__(message)
+        self.status_code = status_code
+
 
 # ---------------------------------------------------------------------------
 # 기본 설정
@@ -109,7 +113,7 @@ def get_html(url):
 
     if response.status_code != 200:
         raise SourceError(
-            f"페이지 요청 HTTP {response.status_code}"
+            f"페이지 요청 HTTP {response.status_code}", status_code=response.status_code
         )
 
     return response.text
@@ -216,7 +220,7 @@ def browser_links(url, article_pattern):
 
             if response and response.status >= 400:
                 raise SourceError(
-                    f"목록 페이지 HTTP {response.status}"
+                    f"목록 페이지 HTTP {response.status}", status_code=response.status
                 )
 
             try:
@@ -477,7 +481,7 @@ def load_blizzard_html(url):
             if response and response.status >= 400:
                 raise SourceError(
                     "블리자드 브라우저 요청 HTTP "
-                    f"{response.status}"
+                    f"{response.status}", status_code=response.status
                 )
 
             try:

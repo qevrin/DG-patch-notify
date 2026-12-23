@@ -1,4 +1,6 @@
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from datetime import datetime, timezone
 from urllib.error import HTTPError
 
@@ -59,6 +61,17 @@ class SteamSources(unittest.TestCase):
             raise HTTPError(url, 503, "unavailable", {}, None)
         with self.assertRaises(HTTPError):
             couponquest_sources(get)
+
+    def test_couponquest_detail_503_is_reported(self):
+        def get(url, _):
+            if url.endswith("robots.txt"): return ""
+            if url == CQ_LIST: return f'<a href="{DETAIL}">candidate</a>'
+            raise HTTPError(url, 503, "unavailable", {}, None)
+        log=StringIO()
+        with redirect_stderr(log):
+            result,count,partial=couponquest_sources(get)
+        self.assertEqual((result,count,partial),({},1,True))
+        self.assertIn("HTTP 503",log.getvalue())
 
 if __name__ == "__main__":
     unittest.main()

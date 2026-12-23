@@ -184,6 +184,12 @@ def couponquest_sources(get=couponquest_get):
             continue
         try:
             links = CouponLinks(get(url, "text/html")).links
+        except HTTPError as error:
+            # Preserve transient status for the upload retry controller.
+            if error.code == 503:
+                print("CouponQuest discovery unavailable: HTTP 503", file=sys.stderr)
+            failed = True
+            continue
         except (OSError, ValueError):
             failed = True
             continue
@@ -280,7 +286,8 @@ def main(argv=None):
                 status = f" HTTP {error.code}" if isinstance(error, HTTPError) else ""
                 print(f"PUBG source: article {urlsplit(url).path} {type(error).__name__}{status}", file=sys.stderr)
             else:
-                print(f"CouponQuest discovery unavailable: linked article {type(error).__name__}", file=sys.stderr)
+                status = f" HTTP {error.code}" if isinstance(error, HTTPError) else ""
+                print(f"CouponQuest discovery unavailable: linked article {type(error).__name__}{status}", file=sys.stderr)
     print(json.dumps(list(results.values()), ensure_ascii=False, indent=2))
     if failures:
         print(f"Coupon collection incomplete: {len(failures)} source error(s)", file=sys.stderr)
