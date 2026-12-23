@@ -258,7 +258,7 @@ async function checkedBatch(env, statements) {
   return results;
 }
 
-function webhookFor(env, game) {
+async function webhookFor(env, game) {
   const names = {
     valorant: "DISCORD_WEBHOOK_VALORANT",
     pubg: "DISCORD_WEBHOOK_PUBG",
@@ -281,9 +281,8 @@ function webhookFor(env, game) {
   }
 
   // Discord가 생성한 메시지 ID를 응답하도록 요청합니다.
-  url.searchParams.set("wait", "true");
-
-  return url.toString();
+  const channels={valorant:"1512795084272173196",pubg:"1512795151985279136",overwatch:"1537369161666134046"};
+  return verifiedWebhook(value,channels[game],"1312428444465762446");
 }
 
 async function postDiscord(webhook, body, isJson) {
@@ -296,7 +295,7 @@ async function postDiscord(webhook, body, isJson) {
         ? { "Content-Type": "application/json" }
         : undefined,
       body: isJson ? JSON.stringify(body) : body,
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(20000)
     });
   } catch {
@@ -357,7 +356,7 @@ async function prepareBanner(url) {
 
   try {
     response = await fetch(url, {
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(20000)
     });
 
@@ -542,7 +541,7 @@ async function sendOneJob(env, jobId, confirmation, deadline = Infinity) {
       throw new AppError("STORED_PAYLOAD_INVALID");
     }
 
-    const webhook = webhookFor(env, job.game);
+    const webhook = await webhookFor(env, job.game);
 
 
 
@@ -684,7 +683,8 @@ async function sendOneJob(env, jobId, confirmation, deadline = Infinity) {
   }
 }
 
-const COUPON_CRON = "*/5 * * * *";
+const SEND_CRON = "0 12 * * *";
+const COLLECT_CRON = "0 11 * * *";
 const COUPON_BANNER = "https://raw.githubusercontent.com/qevrin/DG-patch-notify/main/assets/pubg_coupon_banner.png";
 const PLATFORM_NAMES = new Map([
   ["steam", "Steam"], ["kakao", "카카오"], ["카카오", "카카오"],
@@ -695,7 +695,7 @@ const PLATFORM_NAMES = new Map([
 async function couponUpload(request, env) {
   authenticate(request, env.UPLOAD_TOKEN);
   const value = await readJson(request);
-  const {code, source_url, expires_at, platform_labels} = value ?? {};
+  const {code, source_url, expires_at, platform_labels,scheduled_at} = value ?? {};
   const allowedSource = typeof source_url === "string" &&
     /^https:\/\/(?:www\.)?pubg\.com\/ko\/(?:news|events\/notice)\/[1-9]\d{0,9}\/?$/.test(source_url);
   const expiry = typeof expires_at === "string" &&
@@ -703,19 +703,20 @@ async function couponUpload(request, env) {
     ? Date.parse(expires_at)/1000 : NaN;
   if (typeof code !== "string" || !/^(?=[A-Z0-9-]*[A-Z])[A-Z0-9]+(?:-[A-Z0-9]+)*$/.test(code) ||
       code.length < 5 || code.length > 32 || !allowedSource ||
-      !Number.isSafeInteger(expiry) || expiry <= nowSeconds() + 30 ||
+      !Number.isSafeInteger(expiry) || !validUploadSlot(scheduled_at) || expiry <= scheduled_at + 30 ||
       !Array.isArray(platform_labels) || !platform_labels.length || platform_labels.length > 10 ||
-      !platform_labels.every(s => typeof s === "string" && PLATFORM_NAMES.has(s.toLowerCase()))) {
+      !platform_labels.every(s => typeof s === "string" && ["steam","kakao","카카오"].includes(s.toLowerCase()))) {
     throw new AppError("INVALID_OR_EXPIRED_COUPON");
   }
   const platforms = [...new Set(platform_labels.map(s => PLATFORM_NAMES.get(s.toLowerCase())))].join(", ");
   const result = await env.DB.prepare(`
-    INSERT INTO coupon_jobs(code,source_url,expires_at,platforms,updated_at) VALUES(?,?,?,?,?)
+    INSERT INTO coupon_jobs(code,source_url,expires_at,platforms,updated_at,scheduled_at) VALUES(?,?,?,?,?,?)
     ON CONFLICT(code) DO NOTHING
-  `).bind(code, source_url, expiry, platforms, nowSeconds()).run();
+  `).bind(code, source_url, expiry, platforms, nowSeconds(),scheduled_at).run();
   if (!result.success) throw new AppError("COUPON_DB_WRITE_FAILED", 503);
   const inserted = result.meta.changes === 1;
-  return reply({ok:true,inserted}, inserted ? 201 : 200);
+  const existing=await env.DB.prepare("SELECT state AS status,scheduled_at FROM coupon_jobs WHERE code=?").bind(code).first();
+  return reply({ok:true,inserted,queue_status:inserted?"uploaded":queueStatus(existing,scheduled_at)}, inserted ? 201 : 200);
 }
 
 async function verifiedWebhook(value, channel, guild) {
@@ -725,7 +726,7 @@ async function verifiedWebhook(value, channel, guild) {
     throw new AppError("DISCORD_DESTINATION_NOT_CONFIGURED", 503);
   }
   try {
-    const res = await fetch(value, {method:"GET", redirect:"error", signal:AbortSignal.timeout(10000)});
+    const res = await fetch(value, {method:"GET", redirect:"manual", signal:AbortSignal.timeout(10000)});
     if (!res.ok) throw new Error();
     const info = await res.json();
     if (info.type !== 1 || info.channel_id !== channel || info.guild_id !== guild) {
@@ -751,9 +752,9 @@ async function couponCron(controller, env) {
     WHERE state='pending' AND expires_at<=?`).bind(nowSeconds(), nowSeconds()).run();
   const res = await env.DB.prepare(`
     SELECT id FROM coupon_jobs
-    WHERE state='pending' AND next_attempt_at<=? AND expires_at>?
+    WHERE state='pending' AND scheduled_at=? AND next_attempt_at<=? AND expires_at>?
     ORDER BY expires_at,id LIMIT 10
-  `).bind(nowSeconds(), nowSeconds() + 15).all();
+  `).bind(start,nowSeconds(), nowSeconds() + 15).all();
   if (!res.success) throw new AppError("COUPON_DB_QUERY_FAILED",503);
   if (!res.results.length) return;
   const hook = await couponWebhook(env);
@@ -761,9 +762,9 @@ async function couponCron(controller, env) {
     if (nowSeconds() >= deadline) break;
     const row = await env.DB.prepare(`
       UPDATE coupon_jobs SET state='sending', attempts=attempts+1,updated_at=?
-      WHERE id=? AND state='pending' AND next_attempt_at<=? AND expires_at>?
+      WHERE id=? AND state='pending' AND scheduled_at=? AND next_attempt_at<=? AND expires_at>?
       RETURNING *
-    `).bind(nowSeconds(),id,nowSeconds(),nowSeconds()+15).first();
+    `).bind(nowSeconds(),id,start,nowSeconds(),nowSeconds()+15).first();
     if (!row) continue;
     try {
       const messageId = await postDiscord(hook, {
@@ -785,7 +786,7 @@ async function couponCron(controller, env) {
     } catch (err) {
       const code = err instanceof AppError ? err.code : "COUPON_DELIVERY_UNKNOWN";
       const uncertain = !(err instanceof AppError) || err.uncertain;
-      const retry = code === "DISCORD_RATE_LIMITED" && row.attempts < 3;
+      const retry = false; // Fail closed after the scheduled invocation.
       const state = uncertain ? "uncertain" : retry ? "pending" : "failed";
       await env.DB.prepare(`UPDATE coupon_jobs SET state=?,last_error=?,next_attempt_at=?,updated_at=?
         WHERE id=? AND state='sending'`).bind(
@@ -830,11 +831,14 @@ export default {
           "SELECT id FROM delivery_events LIMIT 1"
         ).all();
 
+        const couponTable=await env.DB.prepare("SELECT scheduled_at FROM coupon_jobs LIMIT 1").all();
+        if(!couponTable.success)throw new AppError("COUPON_SLOT_SCHEMA_MISSING",503);
         const manualEnabled = env.MANUAL_SEND_ENABLED === "true";
 
         return reply({
           ok: true,
           database: "ready",
+          slot_contract: 2,
           upload_auth: env.UPLOAD_TOKEN ? "configured" : "missing",
           send_auth: env.SEND_TOKEN ? "configured" : "missing",
           manual_send_enabled: manualEnabled,
@@ -843,6 +847,13 @@ export default {
         });
       }
 
+      if (path === "/job-status" && request.method === "POST") {
+        authenticate(request,env.UPLOAD_TOKEN);
+        const job=await readJson(request);
+        if(!job || !GAMES.has(job.game) || !httpsUrl(job.article_url) || !validUploadSlot(job.scheduled_at) || !slotGames(job.scheduled_at*1000).includes(job.game)) throw new AppError("Invalid job fields");
+        const existing=await env.DB.prepare("SELECT status,scheduled_at FROM notification_jobs WHERE game=? AND article_url=?").bind(job.game,job.article_url).first();
+        return reply({ok:true,queue_status:queueStatus(existing,job.scheduled_at)});
+      }
       if (path === "/jobs" && request.method === "POST") {
         authenticate(request, env.UPLOAD_TOKEN);
 
@@ -854,8 +865,8 @@ export default {
           job.format !== "ai" ||
           !httpsUrl(job.article_url) ||
           !validBannerUrl(job.banner_url) ||
-          !Number.isSafeInteger(job.scheduled_at) ||
-          job.scheduled_at <= 0
+          !validUploadSlot(job.scheduled_at) ||
+          !slotGames(job.scheduled_at*1000).includes(job.game)
         ) {
           throw new AppError("Invalid job fields");
         }
@@ -884,9 +895,11 @@ export default {
           throw new AppError("DB_WRITE_FAILED", 503);
         }
 
+        const existing=await env.DB.prepare("SELECT status,scheduled_at FROM notification_jobs WHERE game=? AND article_url=?").bind(job.game,job.article_url).first();
         return reply({
           ok: true,
           inserted: result.meta.changes === 1,
+          queue_status:result.meta.changes===1?"uploaded":queueStatus(existing,job.scheduled_at),
           delivery: deliveryMode(env)
         });
       }
@@ -928,12 +941,8 @@ export default {
   },
 
   async scheduled(controller, env) {
-    if (controller.cron === COUPON_CRON) {
-      await couponCron(controller,env);
-      return;
-    }
-
-    if (env.SCHEDULED_DELIVERY_ENABLED !== "true" || controller.cron !== "0 12 * * *") return;
+    if(controller.cron===COLLECT_CRON){await dispatchCollectors(controller,env);return;}
+    if (env.SCHEDULED_DELIVERY_ENABLED !== "true" || controller.cron !== SEND_CRON) return;
     const games = slotGames(controller.scheduledTime);
     if (!games.length) return;
     const slot = controller.scheduledTime / 1000;
@@ -942,7 +951,7 @@ export default {
       console.warn(JSON.stringify({code: "SLOT_OUTSIDE_SEND_WINDOW", slot}));
       return;
     }
-    const results = await Promise.allSettled(games.map(async game => {
+    const results = await Promise.allSettled([...games.map(async game => {
       const result = await env.DB.prepare(`
         SELECT id, article_url, status FROM notification_jobs
         WHERE game = ? AND scheduled_at = ? ORDER BY id DESC LIMIT 11
@@ -954,13 +963,13 @@ export default {
       }
       // 이전 슬롯은 조회하지 않고, 이 슬롯에는 게임별 최신 건 하나만 전송합니다.
       const job = jobs[0];
-      if (!job || jobs.some(j => j.status === "sent") || !["pending", "failed"].includes(job.status)) return;
+      if (!job || jobs.some(j => j.status === "sent") || !["pending", "failed"].includes(job.status)) { console.log(JSON.stringify({game,slot,outcome:job?"already_sent_or_not_sendable":"no_queued_job"})); return; }
       await sendOneJob(env, job.id, {confirm:"SEND", article_url:job.article_url}, deadline);
-    }));
+    }),couponCron(controller,env)]);
     results.forEach((x, i) => {
       if (x.status === "rejected") console.error(JSON.stringify({
         code: x.reason instanceof AppError ? x.reason.code : "SCHEDULED_DELIVERY_FAILED",
-        game: games[i], slot
+        game: games[i] || "coupon", slot
       }));
     });
     if (results.some(x => x.status === "rejected")) throw new Error("SCHEDULED_DELIVERY_FAILED");
@@ -971,10 +980,32 @@ function slotGames(ms) {
   if (!Number.isSafeInteger(ms) || Number.isNaN(d.getTime()) ||
       d.getUTCHours() !== 12 || d.getUTCMinutes() !== 0 ||
       d.getUTCSeconds() !== 0 || d.getUTCMilliseconds() !== 0) return [];
-  return d.getUTCDay() === 3 ? ["overwatch", "valorant", "pubg"] : ["overwatch"];
+  const anchor=Date.UTC(2026,11,16,12);
+  return d.getUTCDay() === 3 && (ms-anchor)%(14*86400000)===0 ? ["overwatch", "valorant", "pubg"] : ["overwatch"];
 }
 function deliveryMode(env) {
   return env.SCHEDULED_DELIVERY_ENABLED === "true" ? "scheduled" :
     env.MANUAL_SEND_ENABLED === "true" ? "manual-only" : "disabled";
 }
-export { slotGames };
+function validUploadSlot(slot,now=nowSeconds()){
+  return Number.isSafeInteger(slot) && slot%86400===43200 && slot-3600<=now && now<slot;
+}
+function queueStatus(row,slot){
+  if(!row)return "new";
+  if(row.status==="sent")return "sent";
+  if(row.scheduled_at===slot && ["pending","failed"].includes(row.status))return "already_queued";
+  return "stale_conflict";
+}
+async function dispatchCollectors(controller,env){
+  const slot=controller.scheduledTime/1000+3600;
+  if(!validUploadSlot(slot) || nowSeconds()>=slot-3300) {console.warn("COLLECT_DISPATCH_LATE");return;}
+  if(!env.GITHUB_DISPATCH_TOKEN){console.warn("COLLECT_DISPATCH_TOKEN_MISSING");return;}
+  const resp=await fetch("https://api.github.com/repos/qevrin/DG-patch-notify/actions/workflows/production-notify.yml/dispatches",{
+    method:"POST",redirect:"manual",
+    headers:{"Authorization":"Bearer "+env.GITHUB_DISPATCH_TOKEN,"Accept":"application/vnd.github+json","Content-Type":"application/json","User-Agent":"DG-Patch-Notify"},
+    body:JSON.stringify({ref:"main",inputs:{slot_utc:String(slot)}}),signal:AbortSignal.timeout(20000)
+  });
+  if(!resp.ok)throw new AppError("COLLECT_DISPATCH_HTTP_"+resp.status,503);
+  console.log(JSON.stringify({slot,outcome:"collection_dispatched"}));
+}
+export { slotGames, validUploadSlot, queueStatus };

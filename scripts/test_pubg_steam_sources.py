@@ -40,13 +40,13 @@ class SteamSources(unittest.TestCase):
 
     def test_only_explicit_steam_is_retained(self):
         html = "<p>공용 쿠폰 코드: EXAMPLE2026</p><p>누구나 사용</p><p>{platform}</p><p>2026-12-31 21:00 KST까지</p>"
-        for platform, expected in [("스팀 및 카카오", True), ("Steam", True), ("PC", False), ("카카오", False), ("콘솔", False), ("모바일", False)]:
+        for platform, expected in [("스팀 및 카카오", True), ("Steam", True), ("PC", False), ("카카오", True), ("콘솔", False), ("모바일", False)]:
             with self.subTest(platform=platform):
                 records = collect(ARTICLE, html.format(platform=platform), NOW)
                 candidate = steam_only(records[0]) if records else None
                 self.assertEqual(bool(candidate), expected)
                 if candidate:
-                    self.assertEqual(prepare([candidate], NOW)[0]["platform_labels"], ["Steam"])
+                    self.assertEqual(prepare([candidate], NOW)[0]["platform_labels"], candidate["platform_labels"])
 
     def test_expired_coupon_not_collected(self):
         html = "<p>공용 쿠폰 코드: EXAMPLE2026</p><p>누구나 사용</p><p>Steam</p><p>2026-12-12 21:00 KST까지</p>"

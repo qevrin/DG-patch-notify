@@ -21,9 +21,9 @@ class Reply(io.BytesIO):
 class Tests(unittest.TestCase):
     def invoke(self, env, gathered=None, gather_error=None):
         body, errors = io.StringIO(), io.StringIO()
-        with patch.dict(target.os.environ, env, clear=True), patch.object(target, "gather", return_value=gathered, side_effect=gather_error), patch.object(target, "build_opener") as build, contextlib.redirect_stdout(body), contextlib.redirect_stderr(errors):
+        with patch.dict(target.os.environ, env, clear=True), patch.object(target, "production_slot", return_value=2000000000), patch.object(target, "gather", return_value=gathered, side_effect=gather_error), patch.object(target, "build_opener") as build, contextlib.redirect_stdout(body), contextlib.redirect_stderr(errors):
             opener = build.return_value
-            opener.open.return_value = Reply(b'{"ok":true,"inserted":true}')
+            opener.open.return_value = Reply(b'{"ok":true,"inserted":true,"queue_status":"uploaded"}')
             rc = target.main()
             return rc, body.getvalue(), errors.getvalue(), build, opener
 
@@ -47,7 +47,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(headers["cf-access-client-id"], "fixture-access-id")
         self.assertEqual(headers["cf-access-client-secret"], "fixture-access-secret")
         payload = json.loads(request.data)
-        self.assertEqual(set(payload), {"code","source_url","expires_at","platform_labels"})
+        self.assertEqual(set(payload), {"code","source_url","expires_at","platform_labels","scheduled_at"})
         self.assertEqual(payload["expires_at"],"2099-01-01T11:00:00+00:00")
         self.assertNotIn("FIXTURE", out)
 
@@ -85,14 +85,13 @@ class Tests(unittest.TestCase):
         build.assert_not_called()
 
     def test_uncertain_worker_result_fails_without_raw_body(self):
-        with patch.dict(target.os.environ, ENV, clear=True), patch.object(target, "build_opener") as build:
+        with patch.dict(target.os.environ, ENV, clear=True), patch.object(target, "production_slot", return_value=2000000000), patch.object(target, "build_opener") as build:
             opener = build.return_value
             opener.open.return_value = Reply(b'{"ok":true,"inserted":"SECRET_BRITTLE_RESPONSE"}')
             candidates = target.prepare([CANDIDATE],datetime.now(timezone.utc))
             with self.assertRaises(target.PreparationError) as result:
-                target.upload_all(candidates)
+                target.upload_all(candidates,2000000000)
             self.assertNotIn("SECRET_BRITTLE_RESPONSE",str(result.exception))
 
 if __name__ == "__main__":
     unittest.main()
-

@@ -804,6 +804,10 @@ AI_SYSTEM_PROMPT = (
 )
 
 
+class Gemini503(RuntimeError):
+    status_code = 503
+
+
 def summarize_with_ai(raw_text):
     if not GEMINI_API_KEY:
         print(
@@ -1019,6 +1023,8 @@ def summarize_with_ai(raw_text):
 
         if response is not None:
             status = response.status_code
+            if status == 503 and os.environ.get("PATCH_PREP_RETRY_503") == "true":
+                raise Gemini503("HTTP 503")
 
             if status not in retry_statuses:
                 print(

@@ -30,6 +30,11 @@ class Cases(unittest.TestCase):
     def test_return_codes(self):
         import contextlib, io
         old = m.fetch
+        old_datetime = m.datetime
+        class Frozen(datetime):
+            @classmethod
+            def now(cls, tz=None): return self.now
+        m.datetime = Frozen
         with contextlib.redirect_stdout(io.StringIO()) as std:
             try:
                 m.fetch = lambda u: self.positive
@@ -40,7 +45,8 @@ class Cases(unittest.TestCase):
                 with contextlib.redirect_stderr(io.StringIO()) as err:
                     self.assertEqual(main([self.url]),1)
                 self.assertIn("incomplete",err.getvalue())
-            finally: m.fetch = old
+            finally:
+                m.fetch = old
+                m.datetime = old_datetime
 if __name__ == "__main__":
     unittest.main(verbosity=2)
-

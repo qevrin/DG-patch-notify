@@ -157,7 +157,7 @@ def couponquest_get(url, content_type):
         return raw.decode("utf-8-sig")
 
 def couponquest_sources(get=couponquest_get):
-    # CouponQuest discovers candidates; it does not establish Steam eligibility.
+    # CouponQuest discovers candidates; it does not establish PC platform eligibility.
     robots_url = CQ_HOST + "/robots.txt"
     policy = RobotFileParser(robots_url)
     try:
@@ -196,9 +196,10 @@ def couponquest_sources(get=couponquest_get):
     return trusted, len(paths), failed
 
 def steam_only(record):
-    if not any(label.casefold() in {"steam", "스팀"} for label in record["platform_labels"]):
-        return None
-    return {**record, "platform_labels": ["Steam"]}
+    # Legacy function name, now PC Steam and Kakao only.
+    labels = {label.casefold() for label in record["platform_labels"]}
+    platforms = [name for name, choices in (("Steam",{"steam","스팀"}),("카카오",{"kakao","카카오"})) if labels & choices]
+    return {**record, "platform_labels": platforms} if platforms else None
 
 def discover():
     # Reuse the repository's normal Playwright installation if requested.
