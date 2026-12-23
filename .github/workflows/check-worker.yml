@@ -176,14 +176,16 @@ jobs:
               or health.get("ok") is not True
               or health.get("database") != "ready"
               or health.get("upload_auth") != "configured"
-              or health.get("delivery") != "disabled"
+              or health.get("delivery") not in ("disabled", "scheduled")
+              or health.get("slot_contract") != 2
+              or health.get("manual_send_enabled") is not False
           ):
               raise SystemExit(
                   f"상태 확인 실패: HTTP {status}. "
                   "Worker 코드, DB 바인딩, UPLOAD_TOKEN 설정을 확인하세요."
               )
 
-          print("1. Worker·DB 연결 정상, 전송 비활성 확인")
+          print("1. Worker·DB 연결 정상, 21시 슬롯 계약 및 수동 전송 차단 확인")
 
           print("=== 2. 업로드 인증 없는 요청 차단 확인 ===")
 
